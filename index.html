@@ -610,7 +610,7 @@ function newGame(){
   G={
     phase:"setup", city:JSON.parse(JSON.stringify(city)),
     name:"", career:0, form:0, party:0, pledges:[0,1,3],
-    term:0, month:0, tab:"gaiyo", metThisMonth:false, viceIdx:null, viceName:null, viceCandNames:null, endorseParties:null, _oppPlan:null, prevOppTypes:null,
+    term:0, month:0, tab:"gaiyo", metThisMonth:false, viceIdx:null, viceName:null, viceCandNames:null, endorseParties:null, _oppPlan:null, prevOppTypes:null, prevParty:null,
     partyVer:2, councilSeats:null, councilProParties:[], councilProInd:0, councilLocal:null,
     arc:null, midDone:false, termStartPop:city.pop, _resignMonth:null,
     startPop:city.pop, pop:city.pop,
@@ -646,7 +646,8 @@ function formLabel(){
 function addLog(when,msg){G.log.unshift({when:when,msg:msg});if(G.log.length>60)G.log.pop()}
 /* ================= 議会構成（政党別議席） ================= */
 /* G.councilSeats: PARTIES と同じ並びの議席数配列＋末尾に無所属の総数。
-   与党系 = G.councilProParties に含まれる政党の議席 ＋ 市長派無所属 G.councilProInd。
+   与党系 = G.councilProParties に含まれる政党の議席 ＋ 市長派無所属 G.councilProInd
+   ＋ 市長と同一視できる地域政党（大阪維新の会など）の議席。
    G.councilPro は常に「与党系議席÷定数」から導出して同期する。 */
 const IND_COLOR="#8a8171";
 function councilTotal(){return (G.city&&G.city.d)?G.city.d:(G.city.k===0?60:(G.city.k===2?12:32))}
@@ -696,6 +697,21 @@ const LOCAL_PARTIES={
   "大分市":{n:"地域政党おおいた",s:"おおいた",c:"#009944",fixed:[1,2]}
 };
 function localPartyFor(city){return LOCAL_PARTIES[city.n]||null}
+/* 地域政党と同一視できる国政政党の対応は「大阪維新の会＝日本維新の会」のみ。
+   減税日本・京都党・社大党・市民ネットワーク系には対応する国政政党が無く、
+   市長がその地域政党の公認・推薦を受ける経路も無いため、一般化はしない */
+const LOCAL_PRO_MAP={"大阪維新の会":4};
+function localPartyIsPro(){
+  /* 市長の党が地域政党と同一視できる場合、その地域政党は与党系として扱う */
+  if(!G||!G.city||!G.councilLocal)return false;
+  const lp=localPartyFor(G.city);
+  if(!lp)return false;
+  const pi=LOCAL_PRO_MAP[lp.n];
+  if(pi==null)return false;
+  if(G.form===0||G.form===1)return G.party===pi;
+  if(G.form===2)return (G.endorseParties||[0,2,1]).indexOf(pi)>=0;
+  return false;
+}
 function indRatioTarget(){
   /* 無所属比率の目安（現実の地方議会データに基づく）：政令市10〜20%／一般市50〜65%／町村80〜87% */
   if(G.city.k===0)return rnd(0.10,0.20);
@@ -716,25 +732,60 @@ function allocByWeights(total,weights){
   for(let k=0;k<order.length&&rest>0;k++){out[order[k].i]++;rest--}
   return out;
 }
-function applyPartyFloors(seats,T){
-  /* 組織政党の下限：公明・共産は市部では候補者を立て切る組織力があり、
+function applyPartyFloors(seats,T,indAvail,proInd){
+  /* 下限保証：組織政党（公明・共産）と前期の市長の公認・推薦党は、
      市長の公認・推薦の配分に押し切られて0になるのは現実とかけ離れるため、
-     一定の下限を最大会派側から回して保つ（町村では適用しない） */
-  if(!G.city||G.city.k===2)return;
-  const floors=[[1,G.city.k===0?0.06:0.09],[7,G.city.k===0?0.04:0.045]]; /* 公明・共産 */
-  floors.forEach(function(fl){
-    const pi=fl[0], target=Math.round(T*fl[1]);
+     一定の下限を最大会派側から回して保つ。
+     公明・共産の下限は町村では適用しないが、前期党の下限は町村でも1議席を目安に保つ。
+     前期党が公明・共産と重なる場合は大きい方の下限を適用する。
+     原資は優先順に、(1)大きな政党会派（他の下限対象はその下限以下に減らさない）、
+     (2)市長派でない無所属（indAvail＝無所属総数−市長派無所属）、
+     (3)市長派無所属（市長派の議員が会派に移る形。地域政党のある一般市など、
+     政党枠が極端に小さい自治体では (1)(2) だけでは下限合計に届かないため）、
+     (4)小さな政党会派、の順で回す。どの段でも議席の付け替えのみで、
+     合計＝定数は壊れない。戻り値は消費後の市長派無所属の数 */
+  if(!G.city)return (typeof proInd==="number")?proInd:0;
+  let indFree=(typeof indAvail==="number")?indAvail:0;
+  /* 市長派無所属の残量。引数で渡されない場合は「無所属総数−市長派でない無所属」から復元する */
+  let proFree=(typeof proInd==="number")?proInd:Math.max(0,(seats[PARTIES.length]||0)-indFree);
+  const targets={};
+  if(G.city.k!==2){
+    targets[1]=Math.round(T*(G.city.k===0?0.06:0.09)); /* 公明 */
+    targets[7]=Math.round(T*(G.city.k===0?0.04:0.045)); /* 共産 */
+  }
+  const pp=(typeof G.prevParty==="number"&&PARTIES[G.prevParty])?G.prevParty:null;
+  if(pp!=null){
+    const t=(G.city.k===2)?1:Math.max(2,Math.round(T*0.05));
+    targets[pp]=Math.max(targets[pp]||0,t);
+  }
+  Object.keys(targets).forEach(function(k){
+    const pi=+k, target=targets[k];
     let guard=0;
-    while((seats[pi]||0)<target&&guard++<T){
-      let donor=-1,donorN=2; /* 3議席以上ある最大の会派から回す */
+    while((seats[pi]||0)<target&&guard++<T*2){
+      /* (1) 都市部は3議席以上、町村は2議席以上ある最大の会派から回す */
+      let donor=-1,donorN=(G.city.k===2)?1:2;
       for(let q=0;q<PARTIES.length;q++){
         if(q===pi)continue;
+        if(targets[q]!=null&&(seats[q]||0)<=targets[q])continue; /* 他の下限対象は、その下限以下には減らさない */
         if((seats[q]||0)>donorN){donorN=seats[q];donor=q}
       }
-      if(donor<0)break;
-      seats[donor]--; seats[pi]++;
+      if(donor>=0){ seats[donor]--; seats[pi]++; continue; }
+      /* (2) 市長派でない無所属から */
+      if(indFree>0&&(seats[PARTIES.length]||0)>0){ seats[PARTIES.length]--; seats[pi]++; indFree--; continue; }
+      /* (3) 市長派無所属から */
+      if(proFree>0&&(seats[PARTIES.length]||0)>0){ seats[PARTIES.length]--; seats[pi]++; proFree--; continue; }
+      /* (4) 小さな政党会派から（他の下限対象の下限は守る） */
+      donor=-1; donorN=0;
+      for(let q=0;q<PARTIES.length;q++){
+        if(q===pi)continue;
+        if(targets[q]!=null&&(seats[q]||0)<=targets[q])continue;
+        if((seats[q]||0)>donorN){donorN=seats[q];donor=q}
+      }
+      if(donor>=0){ seats[donor]--; seats[pi]++; continue; }
+      break;
     }
   });
+  return proFree;
 }
 function proPartyList(){
   if(G.form===0||G.form===1)return (G.party!=null&&PARTIES[G.party])?[G.party]:[];
@@ -750,6 +801,7 @@ function councilProSeats(){
   if(!G.councilSeats)return Math.round(councilTotal()*G.councilPro/100);
   let s=G.councilProInd||0;
   (G.councilProParties||[]).forEach(function(pi){s+=G.councilSeats[pi]||0});
+  if(localPartyIsPro())s+=G.councilLocal.seats||0; /* 市長と同一視できる地域政党は与党系に算入 */
   return s;
 }
 function genCouncil(winShare,noVote){
@@ -784,21 +836,37 @@ function genCouncil(winShare,noVote){
   if(G.form===3)proRatio=clamp(base,0.08,0.35); /* 完全無所属は市長派無所属のみ。少数与党もありうる */
   else proRatio=clamp(base,0.30,0.70);
   let proSeats=clamp(Math.round(T*proRatio),0,Math.floor(T*0.70));
+  /* 市長と同一視できる地域政党（大阪維新の会など）の議席は与党系に算入されるため、
+     与党系目標のうち政党・無所属で配る分からは差し引く */
+  const lpPro=localPartyIsPro();
+  const proRest=Math.max(0,proSeats-(lpPro?localSeats:0));
   /* 与党系の内訳：市長派無所属＋公認・推薦政党の会派 */
   let proInd,proPartySeats;
   if(G.form===3||proParties.length===0){
-    proInd=Math.min(indSeats,proSeats);
+    proInd=Math.min(indSeats,proRest);
     proPartySeats=0;
-    proSeats=proInd;
+    proSeats=proInd+(lpPro?localSeats:0);
   }else{
-    proInd=Math.min(indSeats,Math.round(indSeats*rnd(0.15,0.35)),proSeats);
-    proPartySeats=proSeats-proInd;
+    proInd=Math.min(indSeats,Math.round(indSeats*rnd(0.15,0.35)),proRest);
+    proPartySeats=proRest-proInd;
     if(proPartySeats>partySeatsTotal){
       /* 政党の枠が足りなければ、まず市長派無所属を増やして吸収し、それでも余れば与党系の目標自体を枠に合わせる */
       const extra=proPartySeats-partySeatsTotal;
       const add=Math.min(extra,indSeats-proInd);
       proInd+=add; proPartySeats-=add;
       if(proPartySeats>partySeatsTotal)proPartySeats=partySeatsTotal;
+    }
+    /* 野党・中間系への最小枠：政党枠が4議席以上ある議会では、枠の3割を与党系以外に残す。
+       与党系の政党取り分が枠を食い尽くすと、下限保証のない野党が軒並み0議席になるため。
+       不足分はまず市長派無所属への振り替えで吸収し、与党系全体の比率はなるべく変えない */
+    if(partySeatsTotal>=4){
+      const restFloor=Math.ceil(partySeatsTotal*0.30);
+      if(proPartySeats>partySeatsTotal-restFloor){
+        const excess=proPartySeats-(partySeatsTotal-restFloor);
+        const add=Math.min(excess,indSeats-proInd);
+        proInd+=add; proPartySeats-=add;
+        if(proPartySeats>partySeatsTotal-restFloor)proPartySeats=partySeatsTotal-restFloor;
+      }
     }
   }
   const proAlloc=allocByWeights(proPartySeats,proParties.map(function(pi){return partyWeightFor(pi)*(G.form===0?1.5:1)}));
@@ -812,8 +880,8 @@ function genCouncil(winShare,noVote){
     const ix=proParties.indexOf(pi);
     seats[pi]=(ix>=0?proAlloc[ix]:0)+restAlloc[pi];
   }
-  applyPartyFloors(seats,T);
   seats[PARTIES.length]=indSeats;
+  proInd=applyPartyFloors(seats,T,indSeats-proInd,proInd);
   G.councilSeats=seats;
   G.councilProParties=proParties;
   G.councilProInd=proInd;
@@ -832,14 +900,33 @@ function ensureCouncil(){
   while(diff<0&&guard++<400){if(!shiftSeatFromPro())break;diff++}
   syncCouncilPro();
 }
+function councilFloorMap(){
+  /* 任期中の議席変動でも守る下限：下限保証の対象（公明・共産・前期党）は
+     applyPartyFloors と同じ下限まで、現職市長の公認・推薦党は最低1議席を保つ */
+  const t={};
+  const T=councilTotal();
+  if(G.city&&G.city.k!==2){
+    t[1]=Math.round(T*(G.city.k===0?0.06:0.09)); /* 公明 */
+    t[7]=Math.round(T*(G.city.k===0?0.04:0.045)); /* 共産 */
+  }
+  const pp=(typeof G.prevParty==="number"&&PARTIES[G.prevParty])?G.prevParty:null;
+  if(pp!=null)t[pp]=Math.max(t[pp]||0,(G.city&&G.city.k===2)?1:Math.max(2,Math.round(T*0.05)));
+  (G.councilProParties||[]).forEach(function(pi){t[pi]=Math.max(t[pi]||0,1)});
+  return t;
+}
 function largestNonProIdx(){
-  /* 議席の受け渡し先：市長派でない無所属を優先し、次に最大の野党会派 */
+  /* 議席の受け渡し先：市長派でない無所属を優先し、次に最大の野党会派。
+     下限保証の対象党はその下限以下に減らさず、それ以外の党も任期中の変動では
+     0議席までは減らさない（議席のある政党が会派の出入りだけで消滅するのは不自然なため） */
   const indIx=PARTIES.length;
   const indFree=(G.councilSeats[indIx]||0)-(G.councilProInd||0);
+  const floors=councilFloorMap();
   let best=-1,bestN=0;
   for(let pi=0;pi<PARTIES.length;pi++){
     if((G.councilProParties||[]).indexOf(pi)>=0)continue;
-    if((G.councilSeats[pi]||0)>bestN){bestN=G.councilSeats[pi];best=pi}
+    const n=G.councilSeats[pi]||0;
+    if(n<=Math.max(floors[pi]||0,1))continue;
+    if(n>bestN){bestN=n;best=pi}
   }
   if(indFree>0)return indIx; /* まず市長派でない無所属が市長派に付く。政党の議席に手を付けるのは無所属が尽きてから */
   return best;
@@ -873,9 +960,11 @@ function shiftSeatToPro(){
 }
 function shiftSeatFromPro(){
   if(!G.councilSeats)return false;
-  /* 市長派無所属から先に減らし、次に最小の与党系会派から減らす。受け皿は最大の野党系へ */
+  /* 市長派無所属から先に減らし、次に最小の与党系会派から減らす。受け皿は最大の野党系へ。
+     下限保証の対象党と市長の公認・推薦党は、下限（最低1議席）以下には減らさない */
+  const floors=councilFloorMap();
   let fromP=-1,fromN=Infinity;
-  (G.councilProParties||[]).forEach(function(pi){const n=G.councilSeats[pi]||0;if(n>0&&n<fromN){fromN=n;fromP=pi}});
+  (G.councilProParties||[]).forEach(function(pi){const n=G.councilSeats[pi]||0;if(n>(floors[pi]||0)&&n<fromN){fromN=n;fromP=pi}});
   let dest=-1,destN=-1;
   for(let pi=0;pi<PARTIES.length;pi++){
     if((G.councilProParties||[]).indexOf(pi)>=0)continue;
@@ -2392,18 +2481,27 @@ function tabGikai(){
   const indTotal=G.councilSeats[PARTIES.length]||0;
   const indPro=G.councilProInd||0, indFree=indTotal-indPro;
   const loc=(G.councilLocal&&G.councilLocal.seats>0)?G.councilLocal:null;
+  const locPro=loc?localPartyIsPro():false; /* 市長と同一視できる地域政党は与党系として並べる */
+  const locSeg=function(){return '<i style="width:'+(loc.seats/total*100)+'%;background:'+loc.c+'" title="'+esc(loc.n)+' '+loc.seats+'議席"></i>'};
+  const locRow=function(){return '<div class="seatRow"><span class="partyDot" style="background:'+loc.c+'"></span><span class="sn">'+esc(loc.n)+' <span class="tag">地域政党</span>'+(locPro?' <span class="tag up">与党系</span>':"")+'</span><span class="sv">'+loc.seats+'議席</span></div>'};
   h+='<div class="councilBar" role="img" aria-label="議会構成のグラフ">';
-  rows.forEach(function(r){h+='<i style="width:'+(r.n/total*100)+'%;background:'+PARTIES[r.pi].c+'" title="'+esc(PARTIES[r.pi].n)+' '+r.n+'議席"></i>'});
-  if(loc)h+='<i style="width:'+(loc.seats/total*100)+'%;background:'+loc.c+'" title="'+esc(loc.n)+' '+loc.seats+'議席"></i>';
+  rows.filter(function(r){return r.pro}).forEach(function(r){h+='<i style="width:'+(r.n/total*100)+'%;background:'+PARTIES[r.pi].c+'" title="'+esc(PARTIES[r.pi].n)+' '+r.n+'議席"></i>'});
+  if(loc&&locPro)h+=locSeg();
   if(indPro>0)h+='<i style="width:'+(indPro/total*100)+'%;background:'+IND_COLOR+'" title="無所属（市長派） '+indPro+'議席"></i>';
+  rows.filter(function(r){return !r.pro}).forEach(function(r){h+='<i style="width:'+(r.n/total*100)+'%;background:'+PARTIES[r.pi].c+'" title="'+esc(PARTIES[r.pi].n)+' '+r.n+'議席"></i>'});
+  if(loc&&!locPro)h+=locSeg();
   if(indFree>0)h+='<i style="width:'+(indFree/total*100)+'%;background:repeating-linear-gradient(45deg,'+IND_COLOR+','+IND_COLOR+' 4px,#a89f8d 4px,#a89f8d 8px)" title="無所属 '+indFree+'議席"></i>';
   h+='</div>';
   h+='<p class="small" style="margin:2px 0 8px">左から与党系、右へ野党・中間系。斜線は市長派でない無所属。</p>';
-  rows.forEach(function(r){
-    h+='<div class="seatRow"><span class="partyDot" style="background:'+PARTIES[r.pi].c+'"></span><span class="sn">'+esc(PARTIES[r.pi].n)+(r.pro?' <span class="tag up">与党系</span>':"")+'</span><span class="sv">'+r.n+'議席</span></div>';
+  rows.filter(function(r){return r.pro}).forEach(function(r){
+    h+='<div class="seatRow"><span class="partyDot" style="background:'+PARTIES[r.pi].c+'"></span><span class="sn">'+esc(PARTIES[r.pi].n)+' <span class="tag up">与党系</span></span><span class="sv">'+r.n+'議席</span></div>';
   });
-  if(loc)h+='<div class="seatRow"><span class="partyDot" style="background:'+loc.c+'"></span><span class="sn">'+esc(loc.n)+' <span class="tag">地域政党</span></span><span class="sv">'+loc.seats+'議席</span></div>';
+  if(loc&&locPro)h+=locRow();
   if(indPro>0)h+='<div class="seatRow"><span class="partyDot" style="background:'+IND_COLOR+'"></span><span class="sn">無所属（市長派） <span class="tag up">与党系</span></span><span class="sv">'+indPro+'議席</span></div>';
+  rows.filter(function(r){return !r.pro}).forEach(function(r){
+    h+='<div class="seatRow"><span class="partyDot" style="background:'+PARTIES[r.pi].c+'"></span><span class="sn">'+esc(PARTIES[r.pi].n)+'</span><span class="sv">'+r.n+'議席</span></div>';
+  });
+  if(loc&&!locPro)h+=locRow();
   if(indFree>0)h+='<div class="seatRow"><span class="partyDot" style="background:'+IND_COLOR+'"></span><span class="sn">無所属</span><span class="sv">'+indFree+'議席</span></div>';
   h+='<div class="kv" style="margin-top:8px"><span class="k">市長与党系</span><span class="v">'+pro+'議席（'+Math.round(pro/total*100)+'%）</span></div>'+
     '<div class="kv"><span class="k">野党・中間系</span><span class="v">'+(total-pro)+'議席</span></div>'+
@@ -2788,11 +2886,18 @@ function planOpponentParties(){
   if(Math.random()<0.22)plan.push(pick([0,2]));
   return plan;
 }
+function prevTermParty(){
+  /* 前期の市長の公認・推薦党（form が公認/推薦のときの G.party）。
+     相乗り・完全無所属の期は単独の「前期党」を持たないため対象外 */
+  if((G.form===0||G.form===1)&&G.party!=null&&PARTIES[G.party])return G.party;
+  return null;
+}
 function computeOffers(exclude){
   const ap=approval(),fin=G.finHealth,offers=[];
   const ex=exclude||[];
   if(ap>=62){
-    if(fin>=35&&ex.indexOf(0)<0&&ex.indexOf(2)<0)offers.push({type:"ainori",label:"与野党相乗り推薦",org:30,money:1000,level:2,d:"与党・野党の主要政党がそろって推薦に回るという。組織票は盤石だが、当選後は政策や人事で幅広い配慮を求められる。"});
+    /* 相乗りは推薦党（自民・立憲・公明）のいずれかが対抗候補の応援に回る場合は提示しない */
+    if(fin>=35&&ex.indexOf(0)<0&&ex.indexOf(2)<0&&ex.indexOf(1)<0)offers.push({type:"ainori",label:"与野党相乗り推薦",org:30,money:1000,level:2,d:"与党・野党の主要政党がそろって推薦に回るという。組織票は盤石だが、当選後は政策や人事で幅広い配慮を求められる。"});
     if(ex.indexOf(0)<0)offers.push({type:"party",party:0,label:"自民党の推薦",org:22,money:700,level:1,d:"自民党が推薦を打診してきた。組織票と資金は心強いが、次の任期で党への配慮を求められる場面が出てくる。"});
     if(ex.indexOf(2)<0)offers.push({type:"party",party:2,label:"立憲民主党の推薦",org:20,money:600,level:1,d:"立憲民主党が推薦を打診してきた。組織票は得られるが、政策面で党の主張への配慮を求められる。"});
   }else if(ap>=52){
@@ -2802,23 +2907,62 @@ function computeOffers(exclude){
   }else if(ap>=44){
     if(Math.random()<0.65){const cand=[4,5].filter(function(p){return ex.indexOf(p)<0});if(cand.length){const p2=pick(cand);offers.push({type:"party",party:p2,label:PARTIES[p2].n+"の支持",org:8,money:150,level:1,d:"支持が伸び悩む現職に、"+PARTIES[p2].n+"が「支持」の打診をしてきた。条件は軽いが、見返りも小さい。"})}}
   }
+  /* 継続枠：前期の公認・推薦党からは、支持率帯によらず打診が届く。
+     格付けは前期の形態に合わせ、前期が公認なら「推薦」（数値は支持率52〜61%帯の
+     単独推薦と同じ組織力18・資金500万円）、前期が推薦なら最低「支持」とする。
+     すでに同党の打診（単独推薦、または相乗りの推薦党に含まれる）がある場合と、
+     その党が対抗候補を応援する場合は出さない */
+  const pp=prevTermParty();
+  if(pp!=null&&ex.indexOf(pp)<0){
+    const covered=offers.some(function(o){
+      if(o.type==="party")return o.party===pp;
+      if(o.type==="ainori")return pp===0||pp===2||pp===1; /* 相乗りの推薦党は自民・立憲・公明 */
+      return false;
+    });
+    if(!covered){
+      if(G.form===0)offers.push({type:"party",party:pp,cont:true,label:PARTIES[pp].n+"の推薦",org:18,money:500,level:1,d:"前期に市長を公認で推した"+PARTIES[pp].n+"から、引き続き「推薦」の打診が届いた。形を大きく変えずに戦え、組織票もしっかり得られる。"});
+      else offers.push({type:"party",party:pp,cont:true,label:PARTIES[pp].n+"の支持",org:11,money:250,level:1,d:"前期に市長を推した"+PARTIES[pp].n+"から、引き続き「支持」の打診が届いた。形を大きく変えずに戦えるが、得られる組織票は控えめだ。"});
+    }
+  }
   return offers;
 }
 function startReElection(){
   /* 公約の選び直しが起きる前に、前期の達成状況をアーカイブで確定し、評価用の確定値として保持する */
   archivePledges(); freezePrevPledgeEval();
+  /* 前期の公認・推薦党をここで確定させる（打診の継続枠と、次期の議会の下限保証で使う。
+     この後の打診の受け入れ・辞退で form/party が書き換わるため、この時点で控える） */
+  G.prevParty=prevTermParty();
   G.shackle=null; G.shackleStrain=0;
   G._oppPlan=planOpponentParties();
   const offers=computeOffers(G._oppPlan);
   G.offers=offers;
   const ap=approval();
+  /* 前期の公認・推薦党が対抗候補の応援に回った場合は、その旨が新聞文で分かるようにする */
+  const ppOppLine=(G.prevParty!=null&&PARTIES[G.prevParty]&&(G._oppPlan||[]).indexOf(G.prevParty)>=0)
+    ? '前期に市長を推した'+PARTIES[G.prevParty].n+'は、今回は対抗候補の応援に回る見通しだ。' : '';
+  /* 相乗りが「財政の健全さ35未満」だけを理由に届かなかった場合の注記 */
+  const ainoriFinNote=(ap>=62&&G.finHealth<35&&(G._oppPlan||[]).indexOf(0)<0&&(G._oppPlan||[]).indexOf(2)<0&&(G._oppPlan||[]).indexOf(1)<0&&!offers.some(function(o){return o.type==="ainori"}));
   let h='<div class="secT">再選戦 ― 政党からの打診</div>';
   if(offers.length===0){
-    h+='<div class="paper"><div class="pname">'+esc(G.city.n)+'新聞</div><div class="pdate">選挙情勢</div><h3>現職への推薦打診、動きなし</h3><p>'+esc(G.name)+'市長の支持率は'+ap+'%。各政党とも推薦・支持の判断を保留しており、目立った打診は届いていない。再選戦は組織の後ろ盾なしで戦うことになりそうだ。</p></div>';
+    h+='<div class="paper"><div class="pname">'+esc(G.city.n)+'新聞</div><div class="pdate">選挙情勢</div><h3>現職への推薦打診、動きなし</h3><p>'+esc(G.name)+'市長の支持率は'+ap+'%。各政党とも推薦・支持の判断を保留しており、目立った打診は届いていない。再選戦は組織の後ろ盾なしで戦うことになりそうだ。'+ppOppLine+'</p></div>';
     h+='<button class="btn" onclick="declineOffers()">無所属で出馬する</button>';
   }else{
-    h+='<div class="paper"><div class="pname">'+esc(G.city.n)+'新聞</div><div class="pdate">選挙情勢</div><h3>現職に推薦の打診が相次ぐ</h3><p>'+esc(G.name)+'市長の支持率は'+ap+'%と'+(ap>=62?"高く":"一定の水準にあり")+'、各政党が推薦・支持の打診を寄せている。受けるかどうかは市長自身の判断に委ねられた。</p></div>';
+    /* 新聞文は打診の件数に合わせる（1件だけのときに「相次ぐ」「各政党が寄せている」とは書かない） */
+    let pHead,pBody;
+    if(offers.length===1&&offers[0].cont){
+      pHead='前期の支持政党から、現職に打診';
+      pBody=esc(G.name)+'市長の支持率は'+ap+'%。他の政党からの目立った打診はなかったが、前期に市長を推した'+PARTIES[offers[0].party].n+'から、引き続きの打診が届いた。受けるかどうかは市長自身の判断に委ねられた。';
+    }else if(offers.length===1){
+      pHead='現職に推薦の打診';
+      pBody=esc(G.name)+'市長の支持率は'+ap+'%。'+esc(offers[0].label)+'の打診が届いた。受けるかどうかは市長自身の判断に委ねられた。';
+    }else{
+      pHead='現職に推薦の打診が相次ぐ';
+      pBody=esc(G.name)+'市長の支持率は'+ap+'%と'+(ap>=62?"高く":"一定の水準にあり")+'、各政党が推薦・支持の打診を寄せている。受けるかどうかは市長自身の判断に委ねられた。';
+    }
+    if(ppOppLine)pBody+=ppOppLine;
+    h+='<div class="paper"><div class="pname">'+esc(G.city.n)+'新聞</div><div class="pdate">選挙情勢</div><h3>'+pHead+'</h3><p>'+pBody+'</p></div>';
     h+='<div class="card"><p class="small">打診を受けると組織票と資金で選挙が有利になる代わりに、次の任期でその政党への配慮を求められる場面（しがらみ）が生まれる。すべて断れば「しがらみなき市政」を訴えられ、無党派層に効く。</p></div>';
+    if(ainoriFinNote)h+='<div class="card"><p class="small">なお、与野党相乗りの推薦については、財政の健全さが35を下回っていること（現在 '+Math.round(G.finHealth)+' / 100）への懸念から、政党側が様子見をしているという。</p></div>';
     offers.forEach((o,i)=>{h+='<button class="pick" onclick="acceptOffer('+i+')"><b>'+esc(o.label)+'を受ける</b><div class="d">'+esc(o.d)+'</div><span class="tag up">組織力 +'+o.org+'</span><span class="tag up">資金 +'+o.money+'万円</span><span class="tag dn">しがらみ '+(o.level>=2?"強":"あり")+'</span></button>'});
     h+='<button class="pick" onclick="declineOffers()"><b>すべて断り、完全無所属で戦う</b><div class="d">組織票は得られないが、「しがらみなき市政」の訴えが無党派・浮動層に届く。</div><span class="tag up">現役世代・若者の支持 +</span><span class="tag dn">組織票なし</span></button>';
   }
@@ -2928,6 +3072,9 @@ function doResignElection(){
   G._resignMonth=G.month;
   G.shackle=null; G.shackleStrain=0;
   G.endorse=null; G.declinedEndorse=false; G.offers=null;
+  /* 出直し選は打診を受けず今の形のまま戦うため、出馬形態は変わらない。
+     それでも議会の下限保証の対象として、今期の公認・推薦党を前期党として控えておく */
+  G.prevParty=prevTermParty();
   G._oppPlan=planOpponentParties();
   addLog(dateLabel(),"任期途中で辞任を表明し、出直し選挙に打って出ることにした。公約は現時点の進捗で評価される。");
   addChron("任期途中で辞任し、出直し選挙に打って出た。");
