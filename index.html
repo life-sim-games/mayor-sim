@@ -1187,7 +1187,8 @@ function startElection(isRe){
   G.election={
     day:1, days:electionDays(G.city), stamina:100, money:money,
     aw:aw, org:org, seg:baseSeg, opps:opps, pledgeEval:pledgeEval,
-    pollMid:false, pollLate:false, log:[], done:false, result:null
+    pollMid:false, pollLate:false, log:[], done:false, result:null,
+    revote:false
   };
   G.phase="election";
   if(opps.length===0){
@@ -1225,7 +1226,7 @@ function actionAvailable(a,E){
 function renderElection(){
   const E=G.election,c=G.city;
   if(E.done&&E.result){ if(!E.result.noVote&&(E.countStep==null||E.countStep<4)){renderCounting();return} renderElectionResult(); return }
-  let h='<div class="secT">'+esc(c.n)+(c.k===2?"長":"市長")+'選挙 ― '+(G.term===0?"初挑戦":(G.term+1)+"期目への挑戦")+'</div>';
+  let h='<div class="secT">'+esc(c.n)+(c.k===2?"長":"市長")+'選挙 ― '+(G.term===0?"初挑戦":(G.term+1)+"期目への挑戦")+(E.revote?"（再選挙）":"")+'</div>';
   h+='<div class="hud">'+
     '<div class="cell"><div class="k">選挙戦</div><div class="v">'+E.day+' / '+E.days+'日</div></div>'+
     '<div class="cell"><div class="k">知名度</div><div class="v">'+Math.round(E.aw)+'%</div></div>'+
@@ -1242,6 +1243,9 @@ function renderElection(){
     '<div class="kv"><span class="k">公約達成の評価</span><span class="v">選挙戦の支持 '+(E.pledgeEval.segBonus>0?'+':'')+E.pledgeEval.segBonus+'</span></div>'+
     '<div class="kv"><span class="k">実績の積み上げ</span><span class="v">実績 '+E.pledgeEval.ach+' 件 → 知名度 +'+E.pledgeEval.awBonus+'</span></div>'+
     '<p class="small" style="margin-top:6px">有権者が現職を評価する材料は、前期の公約達成状況。公約達成率は選挙戦の支持に、獲得した実績は知名度に反映されている。今回掲げた新しい公約の達成状況は、次の任期でゼロから記録される。</p></div>';
+  }
+  if(E.revote){
+    h+='<div class="paper"><div class="pname">'+esc(c.n)+'新聞</div><div class="pdate">再選挙</div><h3>法定得票に届かず、再選挙</h3><p>前回の選挙は、1位でも有効投票の4分の1（25%）に届かず、当選者が決まらなかった。候補は'+(E.opps.length+1)+'人に絞られ、改めて選挙が行われる。なお再選挙の回は法定得票数の条件はなく、1位がそのまま当選する。</p></div>';
   }
   h+='<div class="secT">層別の支持</div><div class="card">';
   SEGS.forEach((s,i)=>{h+='<div class="segRow"><span class="nm">'+s+'</span><div class="bar"><i style="width:'+clamp(E.seg[i],0,100)+'%"></i></div><span class="pc">'+Math.round(E.seg[i])+'</span></div>'});
@@ -1358,10 +1362,47 @@ function finishElection(){
   const list=shares();
   list.forEach(x=>{x.votes=Math.round(voters*x.share/100)});
   const winner=list[0];
-  E.done=true; E.result={list:list,turnout:turnout,winner:winner,win:!!winner.me};
   E.countStep=0;
   E.countJit=list.map(function(){return [rnd(0.82,1.18),rnd(0.88,1.12),rnd(0.93,1.07),rnd(0.97,1.03)]});
+  /* 法定得票数：市長選の当選には有効投票の4分の1（25%）が必要。
+     1位でも届かなければ当選者は決まらず、候補を絞って再選挙になる（プレイヤーが1位でも同じ）。
+     ただし再選挙の回（E.revote）ではこのルールを適用せず、1位がそのまま当選する。
+     再選挙は1回の選挙につき最大1回までで、必ず決着する（ループ防止）。 */
+  if(!E.revote && winner.share<25){
+    E.done=true;
+    E.result={revote:true,list:list,turnout:turnout,topName:winner.name,topShare:winner.share,topMe:!!winner.me};
+    save(); renderCounting();
+    return;
+  }
+  E.done=true; E.result={list:list,turnout:turnout,winner:winner,win:!!winner.me};
   save(); renderCounting();
+}
+function startRevote(){
+  const E=G.election,R=E.result;
+  if(!R||!R.revote)return;
+  /* 絞り込み：残す対抗候補は前回の上位から最大3人（プレイヤーと合わせて総候補4人以下）。
+     プレイヤーは必ず残る。撤退した候補の支持ベースは、残った対抗候補のスコアへ
+     合計が変わらないよう比例配分し、票が集中しやすくする。 */
+  const rankNames=R.list.filter(function(x){return !x.me}).map(function(x){return x.name});
+  const keepNames=rankNames.slice(0,3);
+  const dropped=R.list.filter(function(x){return !x.me&&keepNames.indexOf(x.name)<0});
+  const surv=E.opps.filter(function(o){return keepNames.indexOf(o.name)>=0});
+  const totOpp=E.opps.reduce(function(a,o){return a+o.score},0);
+  const survTot=surv.reduce(function(a,o){return a+o.score},0)||1;
+  const f=totOpp/survTot;
+  surv.forEach(function(o){o.score=o.score*f});
+  const ca=CAREERS[G.career];
+  const money=ca.money+(G.city.k===0?2500:(G.city.k===2?-200:800))+(G.term>0?1500:0);
+  G.election={
+    day:1, days:electionDays(G.city), stamina:100, money:money,
+    aw:E.aw, org:E.org, seg:E.seg.slice(), opps:surv, pledgeEval:E.pledgeEval||null,
+    pollMid:false, pollLate:false, log:[], done:false, result:null,
+    revote:true
+  };
+  G.phase="election";
+  addElectLog("再選挙の告示。法定得票数（有効投票の4分の1）に届かず、選挙はやり直しになった。候補者は"+(surv.length+1)+"人に絞られた。");
+  if(dropped.length)addElectLog("撤退した候補："+dropped.map(function(x){return x.name+"氏"}).join("、"));
+  save(); renderElection();
 }
 function renderElectionResult(){
   const E=G.election,R=E.result,c=G.city;
@@ -1369,6 +1410,15 @@ function renderElectionResult(){
   if(R.noVote){
     h+='<div class="paper"><div class="pname">'+esc(c.n)+"新聞"+'</div><div class="pdate">号外</div><h3>'+esc(G.name)+'氏が無投票当選</h3><p>'+esc(c.n)+(c.k===2?"長":"市長")+'選挙は、告示日に立候補を届け出たのが'+esc(G.name)+'氏のみだったため、無投票当選が決まった。対抗馬不在のまま、新しい首長が誕生する。</p></div>';
     h+='<button class="btn" onclick="winElection()">市長に就任する</button>';
+    $app.innerHTML=h; window.scrollTo(0,0); return;
+  }
+  if(R.revote){
+    h+='<div class="paper"><div class="pname">'+esc(c.n)+"新聞"+'</div><div class="pdate">号外</div><h3>当選者決まらず、再選挙へ</h3><p>'+esc(c.n)+(c.k===2?"長":"市長")+'選挙は即日開票されたが、1位の'+esc(R.topName)+'氏でも得票率は'+R.topShare.toFixed(1)+'%にとどまり、法定得票数（有効投票の4分の1＝25%）に届かなかったため、当選者は決まらなかった。'+(R.topMe?'1位はあなただったが、それでも条件には届いていない。':'')+'選挙は候補を絞って、改めて再選挙が行われる。投票率は'+(R.turnout*100).toFixed(1)+'%だった。</p></div>';
+    h+='<div class="card">';
+    R.list.forEach((x,i)=>{h+='<div class="kv"><span class="k">'+(i+1)+'位 '+esc(x.name)+(x.me?"（あなた）":"")+' <span class="versus" style="font-size:12px;color:var(--mut)">'+esc(x.type||"")+'</span></span><span class="v">'+x.votes.toLocaleString()+'票（'+x.share.toFixed(1)+'%）</span></div>'});
+    h+='</div>';
+    h+='<p class="small" style="margin:6px 2px">※再選挙では上位の候補だけが残り、下位の候補は撤退する。再選挙の回は法定得票数の条件はなく、1位がそのまま当選する。</p>';
+    h+='<button class="btn" onclick="startRevote()">再選挙に進む</button>';
     $app.innerHTML=h; window.scrollTo(0,0); return;
   }
   const me=R.list.find(x=>x.me);
